@@ -4,6 +4,29 @@
 // =====================================================================
 const PDFJS = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.min.mjs';
 const PDFJS_WORKER = 'https://cdn.jsdelivr.net/npm/pdfjs-dist@4.4.168/build/pdf.worker.min.mjs';
+/* ---------- الأسئلة العددية: توحيد شكل الجواب (عدد صحيح أو كسر مختزل p/q) ---------- */
+export function canonNum(v) {
+  let s = String(v ?? '').trim();
+  if (!s) return null;
+  s = s.replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d))
+       .replace(/[−–—]/g, '-').replace(/[٫,]/g, '.').replace(/[⁄÷∕]/g, '/').replace(/\s+/g, '');
+  const gcd = (a, b) => { a = a < 0n ? -a : a; b = b < 0n ? -b : b; while (b) [a, b] = [b, a % b]; return a; };
+  const dec = t => { const m = /^([-+]?)(\d*)(?:\.(\d+))?$/.exec(t); if (!m || (!m[2] && !m[3])) return null;
+    const fr = m[3] || ''; let n = BigInt((m[2] || '0') + fr), d = 10n ** BigInt(fr.length); if (m[1] === '-') n = -n; return [n, d]; };
+  let p, q;
+  if (s.includes('/')) { const [a, b, ...rest] = s.split('/'); if (rest.length) return null; const A = dec(a), B = dec(b); if (!A || !B || B[0] === 0n) return null; p = A[0] * B[1]; q = A[1] * B[0]; }
+  else { const A = dec(s); if (!A) return null; [p, q] = A; }
+  if (q < 0n) { p = -p; q = -q; }
+  const g = gcd(p, q) || 1n; p /= g; q /= g;
+  return q === 1n ? String(p) : p + '/' + q;
+}
+export const isNumQ = q => !!q && (q.type === 'num' || !(q.options || []).length);
+// عرض الجواب العددي بكسر حقيقي (بسط فوق مقام)
+export function numHTML(v) {
+  const s = String(v ?? ''); const m = /^(-?)(\d+)\/(\d+)$/.exec(s);
+  if (!m) return '<span dir="ltr">' + s.replace(/-/g, '−').replace(/[<>&]/g, '') + '</span>';
+  return '<span dir="ltr" class="nfr">' + (m[1] ? '−' : '') + '<span class="nfrc"><span>' + m[2] + '</span><span>' + m[3] + '</span></span></span>';
+}
 const rid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 
 /* ---------- 1) محلل JavaScript literal آمن ---------- */
@@ -53,6 +76,18 @@ export function parseJsLiteral(src) {
 }
 
 // يجد المصفوفة بعد const/let/var QUESTIONS = (أو أي اسم مشابه) ويقتطعها بموازنة الأقواس
+// إعدادات الاختبار الاختيارية: const QMETA = { title, desc, minutes, points, penalty, passMark, showAnswers, shuffle }
+export function extractMeta(text) {
+  const m = /(?:const|let|var|window\.)\s*QMETA\s*=\s*\{/.exec(text); if (!m) return null;
+  let i = m.index + m[0].length - 1, depth = 0, q = null;
+  for (let j = i; j < text.length; j++) {
+    const c = text[j];
+    if (q) { if (c === '\\') { j++; continue; } if (c === q) q = null; continue; }
+    if (c === '"' || c === "'" || c === '`') { q = c; continue; }
+    if (c === '{') depth++; else if (c === '}') { depth--; if (depth === 0) { const src = text.slice(i, j + 1); try { return JSON.parse(src); } catch (e) { try { return parseJsLiteral(src); } catch (e2) { return null; } } } }
+  }
+  return null;
+}
 export function extractArray(text, names = ['QUESTIONS', 'questions', 'QUIZ', 'quiz', 'DATA', 'data']) {
   for (const n of names) {
     const re = new RegExp('(?:const|let|var|window\\.)\\s*' + n + '\\s*=\\s*\\[', 'g');
@@ -85,7 +120,8 @@ export function normalizeQuestions(arr) {
   if (!Array.isArray(arr)) throw new Error('الملف لا يحتوي مصفوفة أسئلة');
   const raw = arr.filter(q => q && typeof q === 'object').map(q => {
     const text = pick(q, ['q', 'question', 'text', 'title', 'stem', 'prompt', 'body', 'سؤال', 'السؤال']);
-    let options = pick(q, ['options', 'choices', 'answers', 'opts', 'a', 'alternatives', 'الخيارات']);
+    const isNum = /^(num|numeric|number|عددي)$/i.test(String(q.type || ''));
+    let options = isNum ? [] : pick(q, ['options', 'choices', 'answers', 'opts', 'a', 'alternatives', 'الخيارات']);
     let correctFromOpts = null;
     if (!options) { const L = ['A', 'B', 'C', 'D', 'E', 'F'].filter(k => q[k] !== undefined); if (L.length >= 2) options = L.map(k => q[k]); }
     if (options && !Array.isArray(options) && typeof options === 'object') options = Object.values(options);
@@ -94,7 +130,7 @@ export function normalizeQuestions(arr) {
       return String(o ?? '');
     });
     let correct = pick(q, ['answer', 'correct', 'correctIndex', 'correct_index', 'ans', 'c', 'key', 'correctAnswer', 'right', 'solutionIndex', 'الجواب', 'الإجابة']);
-    return { text: String(text ?? ''), options, rawCorrect: correctFromOpts ?? correct,
+    return { text: String(text ?? ''), options, isNum, rawCorrect: correctFromOpts ?? correct,
       explanation: String(pick(q, ['explanation', 'explain', 'exp', 'hint', 'solution', 'feedback', 'الشرح']) ?? ''),
       points: Number(pick(q, ['points', 'score', 'mark', 'marks', 'weight'])) || 1,
       sec: Number(pick(q, ['time', 'sec', 'seconds', 'timer', 'timeLimit'])) || null };
@@ -103,6 +139,7 @@ export function normalizeQuestions(arr) {
   const nums = raw.filter(r => typeof r.rawCorrect === 'number');
   const oneBased = nums.length > 0 && !nums.some(r => r.rawCorrect === 0) && nums.some(r => r.rawCorrect === r.options.length);
   return raw.map(r => {
+    if (r.isNum) return { id: rid(), type: 'num', text: r.text, options: [], correct: canonNum(r.rawCorrect), points: r.points, sec: r.sec, explanation: r.explanation };
     let c = null, v = r.rawCorrect;
     if (Array.isArray(v)) v = v[0];
     if (typeof v === 'number') c = oneBased ? v - 1 : v;
@@ -190,7 +227,7 @@ export async function importFile(file) {
   const arr = extractArray(text);
   if (arr) {
     let data; try { data = JSON.parse(arr); } catch (e) { data = parseJsLiteral(arr); }
-    return { questions: normalizeQuestions(data), source: 'HTML (QUESTIONS)', warnings };
+    return { questions: normalizeQuestions(data), source: 'HTML (QUESTIONS)', warnings, meta: extractMeta(text) };
   }
   const qs = parseText(/<[a-z][\s\S]*>/i.test(text) ? htmlToText(text) : text);
   if (!qs.length) throw new Error('لم أجد مصفوفة QUESTIONS ولا أسئلة مرقّمة في الملف.');
@@ -198,7 +235,7 @@ export async function importFile(file) {
 }
 
 /* ---------- 5) منقّح HTML للأسئلة (يسمح بالتنسيق والكسور والمعادلات فقط) ---------- */
-const OK_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'SUP', 'SUB', 'BR', 'SPAN', 'DIV', 'P', 'SMALL', 'CODE', 'PRE', 'TABLE', 'TBODY', 'TR', 'TD', 'TH', 'UL', 'OL', 'LI', 'IMG',
+const OK_TAGS = new Set(['B', 'STRONG', 'I', 'EM', 'U', 'SUP', 'SUB', 'BR', 'SPAN', 'DIV', 'P', 'SMALL', 'CODE', 'PRE', 'TABLE', 'TBODY', 'TR', 'TD', 'TH', 'UL', 'OL', 'LI', 'IMG', 'DETAILS', 'SUMMARY', 'HR', 'THEAD',
   'MATH', 'MI', 'MN', 'MO', 'MROW', 'MFRAC', 'MSUP', 'MSUB', 'MSQRT', 'MROOT', 'MTEXT', 'MSPACE', 'MSUBSUP', 'MOVER', 'MUNDER', 'MTABLE', 'MTR', 'MTD']);
 const OK_STYLE = /^(color|background-color|font-weight|font-style|font-size|text-align|vertical-align|display|border-bottom|border-top|padding[\w-]*|margin[\w-]*|line-height|direction|width|text-decoration)$/i;
 export function sanitize(html) {
